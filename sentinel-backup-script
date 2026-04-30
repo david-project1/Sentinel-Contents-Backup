@@ -1,0 +1,467 @@
+<#
+.SYNOPSIS
+    Azure Automation Runbook - Sentinel Workspace Backup to Azure DevOps
+    
+.DESCRIPTION
+    This runbook backs up Microsoft Sentinel workspace configuration to Azure DevOps
+    Uses Azure DevOps REST API (no Git required)
+    Runs on a schedule using Automation Account's Managed Identity
+#>
+
+# Get configuration from Automation Variables
+$SubscriptionId = Get-AutomationVariable -Name 'SubscriptionId'
+$ResourceGroupName = Get-AutomationVariable -Name 'ResourceGroupName'
+$WorkspaceName = Get-AutomationVariable -Name 'WorkspaceName'
+$AzureDevOpsOrg = Get-AutomationVariable -Name 'AzureDevOpsOrg'
+$AzureDevOpsProject = Get-AutomationVariable -Name 'AzureDevOpsProject'
+$AzureDevOpsRepo = Get-AutomationVariable -Name 'AzureDevOpsRepo'
+$PersonalAccessToken = Get-AutomationVariable -Name 'AzureDevOpsPAT'
+
+# Set backup path for runbook
+$BackupPath = "$env:TEMP\SentinelBackup"
+
+Write-Output "============================================"
+Write-Output "Starting Sentinel Backup Runbook"
+Write-Output "Timestamp: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+Write-Output "============================================"
+Write-Output ""
+Write-Output "Configuration:"
+Write-Output "  Subscription: $SubscriptionId"
+Write-Output "  Resource Group: $ResourceGroupName"
+Write-Output "  Workspace: $WorkspaceName"
+Write-Output "  Azure DevOps Org: $AzureDevOpsOrg"
+Write-Output "  Backup Path: $BackupPath"
+Write-Output ""
+
+#region Helper Functions
+
+function Write-Log {
+    param([string]$Message, [string]$Level = "INFO")
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $logMessage = "[$timestamp] [$Level] $Message"
+    Write-Output $logMessage
+}
+
+function Invoke-AzureRestApi {
+    param(
+        [string]$Uri,
+        [string]$Method = "GET"
+    )
+    
+    if ($Uri -match "https://management\.azure\.com(.+)") {
+        $path = $matches[1]
+    } else {
+        Write-Log "Invalid URI format: $Uri" "ERROR"
+        return $null
+    }
+    
+    try {
+        $response = Invoke-AzRestMethod -Path $path -Method $Method
+        
+        if ($response.StatusCode -eq 200) {
+            return ($response.Content | ConvertFrom-Json)
+        } elseif ($response.StatusCode -eq 404 -or $response.StatusCode -eq 400) {
+            Write-Log "No resources found (HTTP $($response.StatusCode))" "INFO"
+            return $null
+        } else {
+            Write-Log "API returned status code $($response.StatusCode)" "INFO"
+            return $null
+        }
+    } catch {
+        Write-Log "API call failed: $_" "WARNING"
+        return $null
+    }
+}
+
+function Export-ToJsonFile {
+    param([object]$Data, [string]$FilePath)
+    
+    $directory = Split-Path -Path $FilePath -Parent
+    $fileName = Split-Path -Path $FilePath -Leaf
+    
+    $illegalChars = '[\\/:*?"<>|]'
+    $sanitizedFileName = $fileName -replace $illegalChars, '_'
+    
+    if ($sanitizedFileName.Length -gt 200) {
+        $extension = [System.IO.Path]::GetExtension($sanitizedFileName)
+        $nameWithoutExt = [System.IO.Path]::GetFileNameWithoutExtension($sanitizedFileName)
+        $sanitizedFileName = $nameWithoutExt.Substring(0, 200 - $extension.Length) + $extension
+    }
+    
+    $sanitizedFilePath = Join-Path $directory $sanitizedFileName
+    
+    if (-not (Test-Path $directory)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    
+    try {
+        $Data | ConvertTo-Json -Depth 100 | Out-File -FilePath $sanitizedFilePath -Encoding UTF8
+        Write-Log "Exported $sanitizedFileName"
+    } catch {
+        Write-Log "Failed to export $sanitizedFileName : $_" "ERROR"
+    }
+}
+
+function Push-ToAzureDevOps {
+    param(
+        [string]$BackupPath,
+        [string]$PAT,
+        [string]$Org,
+        [string]$Project,
+        [string]$Repo
+    )
+    
+    Write-Log "Preparing files for Azure DevOps upload..."
+    
+    # Get all files recursively
+    $allFiles = Get-ChildItem -Path $BackupPath -Recurse -File
+    
+    if ($allFiles.Count -eq 0) {
+        Write-Log "No files to upload" "WARNING"
+        return
+    }
+    
+    Write-Log "Found $($allFiles.Count) files to upload"
+    
+    # Prepare authentication header
+    $base64Pat = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes(":$PAT"))
+    $headers = @{
+        "Authorization" = "Basic $base64Pat"
+        "Content-Type" = "application/json"
+    }
+    
+    # Get repository information
+    $repoUrl = "https://dev.azure.com/$Org/$Project/_apis/git/repositories/$Repo`?api-version=7.0"
+    try {
+        $repoInfo = Invoke-RestMethod -Uri $repoUrl -Headers $headers -Method Get
+        Write-Log "✓ Connected to repository: $($repoInfo.name)"
+    } catch {
+        Write-Log "Failed to connect to Azure DevOps repository: $_" "ERROR"
+        throw
+    }
+    
+    # Get the default branch
+    $defaultBranch = $repoInfo.defaultBranch
+    if (-not $defaultBranch) {
+        $defaultBranch = "refs/heads/main"
+    }
+    Write-Log "Using branch: $defaultBranch"
+    
+    # Get the latest commit
+    $branchName = $defaultBranch -replace "refs/heads/", ""
+    $refsUrl = "https://dev.azure.com/$Org/$Project/_apis/git/repositories/$Repo/refs?filter=heads/$branchName&api-version=7.0"
+    
+    $oldObjectId = $null
+    try {
+        $refs = Invoke-RestMethod -Uri $refsUrl -Headers $headers -Method Get
+        if ($refs.value -and $refs.value.Count -gt 0) {
+            $oldObjectId = $refs.value[0].objectId
+            Write-Log "Found existing commit: $oldObjectId"
+        }
+    } catch {
+        Write-Log "Branch doesn't exist yet, will create it" "INFO"
+    }
+    
+    # If no existing commit, this is the first commit
+    if (-not $oldObjectId) {
+        $oldObjectId = "0000000000000000000000000000000000000000"
+    }
+    
+    # Get existing files in the repository to determine add vs edit
+    $existingFiles = @{}
+    if ($oldObjectId -ne "0000000000000000000000000000000000000000") {
+        try {
+            $itemsUrl = "https://dev.azure.com/$Org/$Project/_apis/git/repositories/$Repo/items?recursionLevel=Full&versionDescriptor.version=$branchName&api-version=7.0"
+            $items = Invoke-RestMethod -Uri $itemsUrl -Headers $headers -Method Get
+            
+            foreach ($item in $items.value) {
+                if (-not $item.isFolder) {
+                    $existingFiles[$item.path] = $true
+                }
+            }
+            Write-Log "Found $($existingFiles.Count) existing files in repository"
+        } catch {
+            Write-Log "Could not retrieve existing files, will treat all as new" "WARNING"
+        }
+    }
+    
+    # Prepare changes array
+    $changes = @()
+    
+    foreach ($file in $allFiles) {
+        $relativePath = $file.FullName.Substring($BackupPath.Length + 1).Replace('\', '/')
+        $azureDevOpsPath = "/$relativePath"
+        $content = Get-Content -Path $file.FullName -Raw -Encoding UTF8
+        
+        # Convert content to base64
+        $contentBytes = [System.Text.Encoding]::UTF8.GetBytes($content)
+        $contentBase64 = [Convert]::ToBase64String($contentBytes)
+        
+        # Determine if this is an add or edit operation
+        $changeType = if ($existingFiles.ContainsKey($azureDevOpsPath)) { "edit" } else { "add" }
+        
+        $change = @{
+            changeType = $changeType
+            item = @{
+                path = $azureDevOpsPath
+            }
+            newContent = @{
+                content = $contentBase64
+                contentType = "base64encoded"
+            }
+        }
+        
+        $changes += $change
+    }
+    
+    Write-Log "Prepared $($changes.Count) changes ($($changes | Where-Object {$_.changeType -eq 'add'} | Measure-Object | Select-Object -ExpandProperty Count) new, $($changes | Where-Object {$_.changeType -eq 'edit'} | Measure-Object | Select-Object -ExpandProperty Count) updated)"
+    
+    # Create the push request
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+    $pushRequest = @{
+        refUpdates = @(
+            @{
+                name = $defaultBranch
+                oldObjectId = $oldObjectId
+            }
+        )
+        commits = @(
+            @{
+                comment = "Automated Sentinel backup - $timestamp"
+                changes = $changes
+            }
+        )
+    } | ConvertTo-Json -Depth 10
+    
+    # Push to Azure DevOps
+    $pushUrl = "https://dev.azure.com/$Org/$Project/_apis/git/repositories/$Repo/pushes?api-version=7.0"
+    
+    try {
+        Write-Log "Uploading to Azure DevOps..."
+        $pushResponse = Invoke-RestMethod -Uri $pushUrl -Headers $headers -Method Post -Body $pushRequest
+        Write-Log "✓ Successfully pushed to Azure DevOps" "SUCCESS"
+        Write-Log "  Commit ID: $($pushResponse.commits[0].commitId)"
+        Write-Log "  URL: https://dev.azure.com/$Org/$Project/_git/$Repo"
+    } catch {
+        $errorDetails = $_.ErrorDetails.Message
+        Write-Log "Failed to push to Azure DevOps: $_" "ERROR"
+        if ($errorDetails) {
+            Write-Log "Error details: $errorDetails" "ERROR"
+        }
+        throw
+    }
+}
+
+#endregion
+
+try {
+    # Import required modules explicitly
+    Write-Log "Importing required modules..."
+    
+    $requiredModules = @('Az.Accounts', 'Az.Resources', 'Az.OperationalInsights')
+    foreach ($moduleName in $requiredModules) {
+        try {
+            Import-Module $moduleName -ErrorAction Stop
+            Write-Log "✓ Imported $moduleName"
+        }
+        catch {
+            Write-Log "ERROR: Failed to import $moduleName : $_" "ERROR"
+            throw "Required module $moduleName is not available."
+        }
+    }
+    
+    # Connect using Managed Identity
+    Write-Log "Connecting to Azure using Managed Identity..."
+    $connection = Connect-AzAccount -Identity
+    
+    if (-not $connection) {
+        throw "Failed to connect using Managed Identity"
+    }
+    
+    Write-Log "Connected as: $($connection.Context.Account.Id)"
+    
+    # Set the subscription context
+    Write-Log "Setting subscription context..."
+    $context = Set-AzContext -SubscriptionId $SubscriptionId
+    
+    if (-not $context) {
+        throw "Failed to set subscription context for: $SubscriptionId"
+    }
+    
+    Write-Log "Successfully connected to Azure"
+    Write-Log "  Subscription: $($context.Subscription.Name)"
+    Write-Log "  Tenant: $($context.Tenant.Id)"
+    
+    # Clean and create backup directory
+    if (Test-Path $BackupPath) {
+        Remove-Item -Path $BackupPath -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $BackupPath -Force | Out-Null
+    
+    $backupDirs = @("AnalyticsRules", "Workbooks", "HuntingQueries", "AutomationRules", 
+                    "Watchlists", "DataConnectors", "LogicApps", "SavedSearches")
+    
+    foreach ($dir in $backupDirs) {
+        New-Item -ItemType Directory -Path (Join-Path $BackupPath $dir) -Force | Out-Null
+    }
+    
+    # Statistics
+    $stats = @{
+        AnalyticsRules = 0; Workbooks = 0; HuntingQueries = 0; AutomationRules = 0
+        Watchlists = 0; DataConnectors = 0; LogicApps = 0; SavedSearches = 0
+    }
+    
+    # Backup Analytics Rules
+    Write-Log "Backing up Analytics Rules..."
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName/providers/Microsoft.SecurityInsights/alertRules?api-version=2023-02-01"
+    $rules = Invoke-AzureRestApi -Uri $uri
+    if ($rules.value) {
+        $stats.AnalyticsRules = $rules.value.Count
+        foreach ($rule in $rules.value) {
+            $safeName = $rule.name.Split('/')[-1]
+            Export-ToJsonFile -Data $rule -FilePath (Join-Path $BackupPath "AnalyticsRules\$safeName.json")
+        }
+    }
+    
+    # Backup Workbooks
+    Write-Log "Backing up Workbooks..."
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Insights/workbooks?api-version=2022-04-01&category=sentinel"
+    $workbooks = Invoke-AzureRestApi -Uri $uri
+    if ($workbooks.value) {
+        $stats.Workbooks = $workbooks.value.Count
+        foreach ($wb in $workbooks.value) {
+            $safeName = $wb.name.Split('/')[-1]
+            Export-ToJsonFile -Data $wb -FilePath (Join-Path $BackupPath "Workbooks\$safeName.json")
+        }
+    }
+    
+    # Backup Automation Rules
+    Write-Log "Backing up Automation Rules..."
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName/providers/Microsoft.SecurityInsights/automationRules?api-version=2023-02-01"
+    $autoRules = Invoke-AzureRestApi -Uri $uri
+    if ($autoRules.value) {
+        $stats.AutomationRules = $autoRules.value.Count
+        foreach ($ar in $autoRules.value) {
+            $safeName = $ar.name.Split('/')[-1]
+            Export-ToJsonFile -Data $ar -FilePath (Join-Path $BackupPath "AutomationRules\$safeName.json")
+        }
+    }
+    
+    # Backup Watchlists
+    Write-Log "Backing up Watchlists..."
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName/providers/Microsoft.SecurityInsights/watchlists?api-version=2023-02-01"
+    $watchlists = Invoke-AzureRestApi -Uri $uri
+    if ($watchlists.value) {
+        $stats.Watchlists = $watchlists.value.Count
+        foreach ($wl in $watchlists.value) {
+            $safeName = $wl.name.Split('/')[-1]
+            Export-ToJsonFile -Data $wl -FilePath (Join-Path $BackupPath "Watchlists\$safeName.json")
+        }
+    }
+    
+    # Backup Data Connectors
+    Write-Log "Backing up Data Connectors..."
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName/providers/Microsoft.SecurityInsights/dataConnectors?api-version=2023-02-01"
+    $connectors = Invoke-AzureRestApi -Uri $uri
+    if ($connectors.value) {
+        $stats.DataConnectors = $connectors.value.Count
+        foreach ($dc in $connectors.value) {
+            $safeName = $dc.name.Split('/')[-1]
+            Export-ToJsonFile -Data $dc -FilePath (Join-Path $BackupPath "DataConnectors\$safeName.json")
+        }
+    }
+    
+    # Backup Logic Apps
+    Write-Log "Backing up Logic Apps..."
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.Logic/workflows?api-version=2019-05-01"
+    $logicApps = Invoke-AzureRestApi -Uri $uri
+    if ($logicApps.value) {
+        $stats.LogicApps = $logicApps.value.Count
+        foreach ($la in $logicApps.value) {
+            $safeName = $la.name.Split('/')[-1]
+            Export-ToJsonFile -Data $la -FilePath (Join-Path $BackupPath "LogicApps\$safeName.json")
+        }
+    }
+    
+    # Backup Saved Searches
+    Write-Log "Backing up Saved Searches..."
+    $uri = "https://management.azure.com/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroupName/providers/Microsoft.OperationalInsights/workspaces/$WorkspaceName/savedSearches?api-version=2020-08-01"
+    $searches = Invoke-AzureRestApi -Uri $uri
+    if ($searches.value) {
+        $stats.SavedSearches = $searches.value.Count
+        foreach ($ss in $searches.value) {
+            $safeName = $ss.name.Split('/')[-1]
+            Export-ToJsonFile -Data $ss -FilePath (Join-Path $BackupPath "SavedSearches\$safeName.json")
+        }
+    }
+    
+    # Create backup report
+    Write-Log "Creating backup report..."
+    $reportPath = Join-Path $BackupPath "BACKUP_REPORT.md"
+    
+    $reportContent = @"
+# Sentinel Backup Report
+
+**Date:** $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+**Workspace:** $WorkspaceName
+**Subscription:** $SubscriptionId
+**Resource Group:** $ResourceGroupName
+
+## Backup Summary
+
+| Component | Count |
+|-----------|-------|
+| Analytics Rules | $($stats.AnalyticsRules) |
+| Workbooks | $($stats.Workbooks) |
+| Automation Rules | $($stats.AutomationRules) |
+| Watchlists | $($stats.Watchlists) |
+| Data Connectors | $($stats.DataConnectors) |
+| Logic Apps | $($stats.LogicApps) |
+| Saved Searches | $($stats.SavedSearches) |
+
+## Azure DevOps Repository
+
+- **Organization:** $AzureDevOpsOrg
+- **Project:** $AzureDevOpsProject
+- **Repository:** $AzureDevOpsRepo
+
+---
+*This backup was generated automatically by Azure Automation*
+"@
+    
+    try {
+        $reportContent | Out-File -FilePath $reportPath -Encoding UTF8 -Force
+        Write-Log "✓ Backup report created"
+    } catch {
+        Write-Log "Warning: Failed to create backup report: $_" "WARNING"
+        # Continue even if report fails
+    }
+    
+    # Push to Azure DevOps using REST API (no Git needed)
+    Push-ToAzureDevOps -BackupPath $BackupPath -PAT $PersonalAccessToken `
+        -Org $AzureDevOpsOrg -Project $AzureDevOpsProject -Repo $AzureDevOpsRepo
+    
+    Write-Output ""
+    Write-Output "============================================"
+    Write-Output "Backup Summary:"
+    Write-Output "  Analytics Rules: $($stats.AnalyticsRules)"
+    Write-Output "  Workbooks: $($stats.Workbooks)"
+    Write-Output "  Automation Rules: $($stats.AutomationRules)"
+    Write-Output "  Watchlists: $($stats.Watchlists)"
+    Write-Output "  Data Connectors: $($stats.DataConnectors)"
+    Write-Output "  Logic Apps: $($stats.LogicApps)"
+    Write-Output "  Saved Searches: $($stats.SavedSearches)"
+    Write-Output "============================================"
+    Write-Output "✓ Backup completed successfully!"
+    Write-Output "============================================"
+    
+} catch {
+    Write-Log "ERROR: $_" "ERROR"
+    Write-Log $_.ScriptStackTrace "ERROR"
+    throw
+} finally {
+    # Cleanup
+    if (Test-Path $BackupPath) {
+        Remove-Item -Path $BackupPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
